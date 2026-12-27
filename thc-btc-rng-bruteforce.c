@@ -6,6 +6,7 @@
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ec.h>
+#include <openssl/bn.h>
 #include <openssl/rand.h>
 #include <openssl/pem.h>
 #include <openssl/ripemd.h>
@@ -56,84 +57,42 @@ typedef struct _prog_t
 	char *ver;	// bitcoin software version
 	int setup[6];	// Calls to RAND_* funcitons before key gen
 	int gen[4];	// Key Gen...
+	int special;	// 1 = 0.2.0 CDB-close interleaving, handled separately
 } prog_t;
 
 /*
  * Programm Code:
  *  0 	= END of list
- * -1	= Call to ec-key-gen
- * -2	= Call to RAND_bytes(32);
- * -3	= Call to RAND_add(8);
+ * -1	= EC_KEY_generate_key()   (bnrand: RAND_add(sizeof(time_t)) + RAND_bytes(32))
+ * -2	= RAND_bytes(32)
+ * -3	= RAND_add(NULL, 8, 0)    (RandAddSeed() / RandAddSeedPerfmon())
+ * -4	= CKey::MakeNewKey() for 0.9.x+ (RAND_bytes(32) + range check, no time() add)
  * >0	= Call n-times to RAND_bytes(8)
+ *
+ * The sequences below are derived from the tagged Bitcoin sources for a fresh
+ * wallet on Linux (default keypool, no encryption).  Every build also runs the
+ * static CInit ctor (util.cpp), which does RAND_add(8) before main(); from
+ * 0.3.8 on, RandAddSeedPerfmon() calls RandAddSeed() on every invocation:
+ *   v0.2.0            CInit A8; wallet-DB load/close A8; key.  CDB::Close()
+ *                     also does A8, so key 1 is preceded by 3 more A8s and
+ *                     later keys by 1 A8 each (handled by special=1).
+ *   v0.3.8            CInit A8; LoadWallet A8 + key; per-key A8 + key
+ *   v0.3.24 / v0.5.1  CInit A8; LoadWallet A8; per-key A8 + key
+ *   v0.6.3 / v0.8.6   global CAddrMan RAND_bytes(32); CInit A8;
+ *                     init fFirstRun A8; per-key A8 + EC key
+ *   v0.9.1 / v0.9.4 /
+ *   v0.10.0           same, but CKey::MakeNewKey uses RAND_bytes(32) directly
  */
-/* Same behavior/execution-path on le32 or le64 */
 prog_t progs[] = {
-{"", "0.3.24",		{-3, -3, 0, 0, 0, 0},		{-3, -1, 0, 0}},
-{"", "0.8.6-d", 	{-2, -3, -3, 0, 0, 0}, 		{-3, -1, 0, 0}},
-{"", "0.8.6-qt", 	{-3, -2, -3, 0, 0, 0}, 		{-3, -1, 0, 0}},
-{"", "0.9.1-d", 	{1800, -2, -3, -3, 0, 0}, 	{-1, 0, 0, 0}},
-{"", "0.9.4-d", 	{-2, 1800, -3, -3, 0, 0}, 	{-1, 0, 0, 0}},
-{"", "unknownA", 	{0, 0, 0, 0, 0, 0}, 		{-1, 0, 0, 0}},
-{"", "unknownB", 	{0, 0, 0, 0, 0, 0}, 		{-3, -1, 0, 0}},
-{"", "unknownC", 	{-3, 0, 0, 0, 0, 0}, 		{-1, 0 , 0, 0}},
-{"", "unknownD", 	{-3, -3, 0, 0, 0, 0}, 		{-1, 0 , 0, 0}},
-{"", "unknownE", 	{-3, 0, 0, 0, 0, 0}, 		{-3, -1, 0, 0}},
-{"", "unknownF", 	{-3, -3, -3, 0, 0, 0}, 		{-3, -1, 0, 0}},
-{"", "unknownG", 	{-3, -3, -3, -3, 0, 0}, 	{-3, -1, 0, 0}},
-{"", "unknownH", 	{-3, -3, -2, 0, 0, 0}, 		{-3, -1, 0, 0}},
-{"", "unknownI", 	{-3, -3, -2, -3, 0, 0},		{-3, -1, 0, 0}},
-{"", "unknownJ", 	{-3, -3, -2, -3, -3, 0}, 	{-3, -1, 0, 0}},
-{"", "unknownK", 	{-3, -2, -2, -3, 0, 0}, 	{-3, -1, 0, 0}}, //#15
-/* More random guessig and fuzzing below: */
-//{"", "unknownA0", 	{-3, -3, -3, -3, 0, 0}, 	{-3, -1, 0, 0}},
-{"", "unknownA1", 	{-2, -3, -3, -3, 0, 0}, 	{-3, -1, 0, 0}},
-{"", "unknownA2", 	{-3, -2, -3, -3, 0, 0}, 	{-3, -1, 0, 0}},
-//{"", "unknownA3", 	{-3, -3, -2, -3, 0, 0}, 	{-3, -1, 0, 0}},
-{"", "unknownA4", 	{-3, -3, -3, -2, 0, 0}, 	{-3, -1, 0, 0}},
-
-//{"", "unknownB0", 	{-3, -3, -3, 0, 0, 0}, 		{-3, -1, 0, 0}},
-//{"", "unknownB1", 	{-2, -3, -3, 0, 0, 0}, 		{-3, -1, 0, 0}},
-//{"", "unknownB2", 	{-3, -2, -3, 0, 0, 0}, 		{-3, -1, 0, 0}},
-//{"", "unknownB3", 	{-3, -3, -2, 0, 0, 0}, 		{-3, -1, 0, 0}},
-
-//{"", "unknownC0", 	{-3, -3, 0, 0, 0, 0}, 		{-3, -1, 0, 0}},
-{"", "unknownC1", 	{-2, -3, 0, 0, 0, 0}, 		{-3, -1, 0, 0}},
-{"", "unknownC2", 	{-3, -2, 0, 0, 0, 0}, 		{-3, -1, 0, 0}},
-
-{"", "unknownD0", 	{-3, -3, -3, -3, -3, 0}, 	{-3, -1, 0, 0}},
-{"", "unknownD1", 	{-2, -3, -3, -3, -3, 0}, 	{-3, -1, 0, 0}},
-{"", "unknownD2", 	{-3, -2, -3, -3, -3, 0}, 	{-3, -1, 0, 0}},
-//{"", "unknownD3", 	{-3, -3, -2, -3, -3, 0}, 	{-3, -1, 0, 0}},
-{"", "unknownD4", 	{-3, -3, -3, -2, -3, 0}, 	{-3, -1, 0, 0}},
-{"", "unknownD5", 	{-3, -3, -3, -3, -2, 0}, 	{-3, -1, 0, 0}},
-
-{"", "unknownE0", 	{-3, 0, 0, 0, 0, 0}, 		{-3, -1 , 0, 0}},
-
-/* More random guessig and fuzzing below: */
-{"", "unknownA0x", 	{-3, -3, -3, -3, 0, 0}, 	{-1, 0, 0, 0}},
-{"", "unknownA1x", 	{-2, -3, -3, -3, 0, 0}, 	{-1, 0, 0, 0}},
-{"", "unknownA2x", 	{-3, -2, -3, -3, 0, 0}, 	{-1, 0, 0, 0}},
-{"", "unknownA3x", 	{-3, -3, -2, -3, 0, 0}, 	{-1, 0, 0, 0}},
-{"", "unknownA4x", 	{-3, -3, -3, -2, 0, 0}, 	{-1, 0, 0, 0}},
-
-{"", "unknownB0x", 	{-3, -3, -3, 0, 0, 0}, 		{-1, 0, 0, 0}},
-{"", "unknownB1x", 	{-2, -3, -3, 0, 0, 0}, 		{-1, 0, 0, 0}},
-{"", "unknownB2x", 	{-3, -2, -3, 0, 0, 0}, 		{-1, 0, 0, 0}},
-{"", "unknownB3x", 	{-3, -3, -2, 0, 0, 0}, 		{-1, 0, 0, 0}},
-
-//{"", "unknownC0x", 	{-3, -3, 0, 0, 0, 0}, 		{-1, 0, 0, 0}},
-{"", "unknownC1x", 	{-2, -3, 0, 0, 0, 0}, 		{-1, 0, 0, 0}},
-{"", "unknownC2x", 	{-3, -2, 0, 0, 0, 0}, 		{-1, 0, 0, 0}},
-
-{"", "unknownD0x", 	{-3, -3, -3, -3, -3, 0}, 	{-1, 0, 0, 0}},
-{"", "unknownD1x", 	{-2, -3, -3, -3, -3, 0}, 	{-1, 0, 0, 0}},
-{"", "unknownD2x", 	{-3, -2, -3, -3, -3, 0}, 	{-1, 0, 0, 0}},
-{"", "unknownD3x", 	{-3, -3, -2, -3, -3, 0}, 	{-1, 0, 0, 0}},
-{"", "unknownD4x", 	{-3, -3, -3, -2, -3, 0}, 	{-1, 0, 0, 0}},
-{"", "unknownD5x", 	{-3, -3, -3, -3, -2, 0}, 	{-1, 0, 0, 0}},
-
-//{"", "unknownE0x", 	{-3, 0, 0, 0, 0, 0}, 		{-1, 0 , 0, 0}},
-
+{"", "0.2.0", 	{-3, -3, 0, 0, 0, 0}, 		{-1, 0, 0, 0}, 		1},
+{"", "0.3.8", 	{-3, 0, 0, 0, 0, 0}, 		{-3, -1, 0, 0}, 	0},
+{"", "0.3.24",	{-3, -3, 0, 0, 0, 0},		{-3, -1, 0, 0}, 	0},
+{"", "0.5.1", 	{-3, -3, 0, 0, 0, 0}, 		{-3, -1, 0, 0}, 	0},
+{"", "0.6.3", 	{-2, -3, -3, 0, 0, 0}, 		{-3, -1, 0, 0}, 	0},
+{"", "0.8.6", 	{-2, -3, -3, 0, 0, 0}, 		{-3, -1, 0, 0}, 	0},
+{"", "0.9.1", 	{-2, -3, -3, 0, 0, 0}, 		{-3, -4, 0, 0}, 	0},
+{"", "0.9.4", 	{-2, -3, -3, 0, 0, 0}, 		{-3, -4, 0, 0}, 	0},
+{"", "0.10.0", 	{-2, -3, -3, 0, 0, 0}, 		{-3, -4, 0, 0}, 	0},
 };
 
 int
@@ -299,6 +258,8 @@ CreateAddress(EC_KEY *eckey, unsigned char *b58upkh, unsigned char *b58cpkh, uns
 
 	b58enc(b58cpsh, &b58sz, cdst, sizeof (cdst));
 	//DEBUGF("P2SH CAddress: %s\n", b58cpsh);
+	OPENSSL_free(pbegin);
+	return 0;
 }
 
 /*
@@ -564,6 +525,65 @@ do_getopts(int argc, char *argv[])
 	//fprintf(stderr, "Stats: Pid %d - %d\n", gopt.pid_start, gopt.pid_end);
 }
 
+/*
+ * CKey::MakeNewKey() as used by Bitcoin 0.9.x and 0.10.x:
+ *
+ *     do { RAND_bytes(vch, 32); } while (!Check(vch));
+ *
+ * Check() rejects zero and values >= the group order.  Unlike
+ * EC_KEY_generate_key()/BN_rand_range there is no RAND_add() of time().
+ */
+static int
+MakeKeyFromRand(EC_KEY *eckey)
+{
+	unsigned char buf[32];
+	BIGNUM *priv = NULL, *order = NULL;
+	BN_CTX *ctx = NULL;
+	EC_POINT *pub = NULL;
+	const EC_GROUP *group = EC_KEY_get0_group(eckey);
+	int ok = 0;
+
+	if (group == NULL)
+		return 0;
+	if ((order = BN_new()) == NULL) goto err;
+	if ((ctx = BN_CTX_new()) == NULL) goto err;
+	if ((priv = BN_new()) == NULL) goto err;
+	if ((pub = EC_POINT_new(group)) == NULL) goto err;
+	if (!EC_GROUP_get_order(group, order, ctx)) goto err;
+
+	do
+	{
+		if (!RAND_bytes(buf, sizeof buf)) goto err;
+		if (!BN_bin2bn(buf, sizeof buf, priv)) goto err;
+	}
+	while (BN_is_zero(priv) || BN_cmp(priv, order) >= 0);
+
+	if (!EC_KEY_set_private_key(eckey, priv)) goto err;
+	if (!EC_POINT_mul(group, pub, priv, NULL, NULL, ctx)) goto err;
+	if (!EC_KEY_set_public_key(eckey, pub)) goto err;
+	ok = 1;
+
+err:
+	if (priv) BN_clear_free(priv);
+	if (order) BN_free(order);
+	if (pub) EC_POINT_free(pub);
+	if (ctx) BN_CTX_free(ctx);
+	return ok;
+}
+
+static void
+print_new_key(void)
+{
+	unsigned char b58up2pkh[35];
+	unsigned char b58cp2pkh[35];
+	unsigned char b58cp2sh[35];
+
+	if (! (EC_KEY_generate_key(myecc)))
+		ERREXIT("EC_KEY_generate_key() failed. We fucked up.\n");
+	CreateAddress(myecc, b58up2pkh, b58cp2pkh, b58cp2sh);
+	PrintAddress(b58up2pkh, b58cp2pkh, b58cp2sh);
+}
+
 static void
 prog_run(pid_t pid, prog_t *p)
 {
@@ -575,6 +595,28 @@ prog_run(pid_t pid, prog_t *p)
 
 	THC_hitme(0);	// Reset state
 	THC_hitme(pid);	// Set PID
+
+	if (p->special == 1)
+	{
+		/* 0.2.0: CInit A8; wallet-DB load/close A8; key 0.
+		 * CDB::Close() seeds, so key 1 is preceded by AddKey,
+		 * WriteName and WriteDefaultKey A8s; each later key by
+		 * the previous AddKey A8. */
+		RAND_add(NULL, 8, 0);
+		RAND_add(NULL, 8, 0);
+		print_new_key();
+		for (int n = 1; n < gopt.n_keys; n++)
+		{
+			RAND_add(NULL, 8, 0);
+			if (n == 1)
+			{
+				RAND_add(NULL, 8, 0);
+				RAND_add(NULL, 8, 0);
+			}
+			print_new_key();
+		}
+		return;
+	}
 
 	int i = 0;
 	for (i = 0; p->setup[i] != 0; i++)
@@ -609,6 +651,14 @@ prog_run(pid_t pid, prog_t *p)
 			{
 				if (! (EC_KEY_generate_key(myecc)))
 					ERREXIT("EC_KEY_generate_key() failed. We fucked up.\n");
+				CreateAddress(myecc, b58up2pkh, b58cp2pkh, b58cp2sh);
+				PrintAddress(b58up2pkh, b58cp2pkh, b58cp2sh);
+				break;
+			}
+			if (p->gen[i] == -4)
+			{
+				if (! (MakeKeyFromRand(myecc)))
+					ERREXIT("MakeKeyFromRand() failed.\n");
 				CreateAddress(myecc, b58up2pkh, b58cp2pkh, b58cp2sh);
 				PrintAddress(b58up2pkh, b58cp2pkh, b58cp2sh);
 				break;
