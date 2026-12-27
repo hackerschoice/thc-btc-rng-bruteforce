@@ -4,6 +4,12 @@ A tool to determine if anyone ever used the Bitcoin client software to receive a
 
 **Answer:** We did not find any. Though, it was a lot of fun searching...
 
+> **Correction (2026-12-20):** the per-version RAND-call table originally used
+> here did not match the tagged Bitcoin sources. `FINDINGS.md` documents the
+> corrected sequences (including the static `CInit` seed and 0.2.0's
+> `CDB::Close()` seeds), the regenerated CSV/TXT artifacts, and a
+> 9,830,100-address sweep of the first 10 keys with 0 hits.
+
 The broken version of OpenSSL was being seeded only by the process ID. Due to differences between endianness and sizeof(long), the output was architecture-specific: little-endian 32bit (e.g. i386), little-endian 64bit (e.g. amd64, ia64), big-endian 32bit (e.g. powerpc, sparc). PID 0 is the kernel and PID_MAX (32768) is not reached when wrapping, so there were 32767 possible random number streams per architecture.
 
 Perhaps this research motivates somebody to check against other broken RNG's...
